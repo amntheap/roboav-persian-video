@@ -33,6 +33,8 @@ class Core(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d);localize.init(p)
             localize.write(p/"Analysis/voice-transcript.json",{"segments":[{"start":0,"end":1,"text":"سلام","words":[{"start":0,"end":1,"word":"سلام"}]}]})
+            with self.assertRaises(ValueError):localize.captions(p,{},"word")
+            localize.write(p/"Analysis/approved-narration.json",{"approved":True,"timing_reviewed":True,"text":"سلام","words":[{"start":0,"end":1,"text":"سلام"}]})
             localize.captions(p,{},"word")
             self.assertIn("سلام",(p/"Analysis/captions.srt").read_text(encoding="utf8"))
 if __name__=="__main__":unittest.main()

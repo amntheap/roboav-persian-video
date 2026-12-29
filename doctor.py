@@ -1,5 +1,5 @@
 """Check real local capabilities; no network or model downloads."""
-import argparse, importlib, shutil, subprocess, sys, os
+import argparse, importlib, importlib.util, shutil, subprocess, sys, os
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent
 if (ROOT/"assets/tessdata").is_dir(): os.environ.setdefault("TESSDATA_PREFIX",str(ROOT/"assets/tessdata"))
@@ -14,6 +14,15 @@ def check(label, test, remedy, required):
 def cmd(*args):
     if not shutil.which(args[0]):raise RuntimeError("Not on PATH")
     return subprocess.check_output(args,stderr=subprocess.STDOUT,text=True,encoding="utf-8",errors="replace",timeout=30)
+def existing_font():
+    dirs=[ROOT/"assets/fonts"]
+    if sys.platform=="win32":
+        dirs.extend([Path(os.environ.get("WINDIR","C:/Windows"))/"Fonts",Path(os.environ.get("LOCALAPPDATA",str(Path.home())))/"Microsoft/Windows/Fonts"])
+    else:dirs.extend([Path.home()/".local/share/fonts",Path("/usr/share/fonts/truetype/vazirmatn")])
+    for d in dirs:
+        for name in ("Vazirmatn.ttf","Vazirmatn-Regular.ttf","Vazir.ttf"):
+            if (d/name).is_file():return str(d/name)
+    return False
 def main():
     p=argparse.ArgumentParser();p.add_argument("--profile",choices=["minimal","standard","full"],default="standard");a=p.parse_args()
     checks=[]
@@ -27,11 +36,11 @@ def main():
     if importlib.util.find_spec("torch"):
         import torch
         print("[INFO] Processing Device:","CUDA" if torch.cuda.is_available() else "MPS available; Whisper defaults CPU" if torch.backends.mps.is_available() else "CPU")
-    c("OpenCV",lambda:importlib.import_module("cv2").__version__,"Install standard profile",standard)
+    c("OpenCV",lambda:importlib.import_module("cv2").__version__,"Optional advanced editor",False)
     c("Pillow RAQM",lambda:importlib.import_module("PIL.features").check_feature("raqm"),"Install Pillow wheel with libraqm",standard)
     c("Tesseract",lambda:cmd("tesseract","--version").splitlines()[0],"Install Tesseract",standard)
     for lang in ("eng","fas"):c(f"Tesseract {lang}",lambda l=lang:l in cmd("tesseract","--list-langs").splitlines(),"Install language data; set TESSDATA_PREFIX",lang=="eng" and standard)
-    c("Vazirmatn",lambda:(ROOT/"assets/fonts/Vazirmatn.ttf").is_file(),"Supply a licensed Vazirmatn .ttf under assets/fonts",standard)
+    c("Vazirmatn",existing_font,"Search installed fonts or point project config to a licensed existing font; no download needed",standard)
     c("EasyOCR",lambda:importlib.import_module("easyocr").__version__,"Install full profile",full)
     c("Node",lambda:cmd("node","--version").strip(),"Install Node >=22.19 for optional editors",False)
     c("npm",lambda:cmd("npm.cmd" if sys.platform=="win32" else "npm","--version").strip(),"Install Node/npm",False)

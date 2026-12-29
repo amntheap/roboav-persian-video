@@ -12,29 +12,24 @@ Clone the repository:
 git clone https://github.com/amntheap/roboav-persian-video.git
 cd roboav-persian-video
 ```
-Windows PowerShell (Python 3.11 recommended):
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Profile standard -InstallSystemTools -InstallAssets
-.\.venv\Scripts\Activate.ps1
-python doctor.py --profile standard
-```
-The bypass applies only to this PowerShell process; inspect the script before running it. Winget installs missing system tools only if requested. If new tools are not in PATH until terminal restart, reopen and rerun. Set TESSDATA_PREFIX to the repository's assets/tessdata if the system lacks Persian/English data.
+## Reuse installed tools first
+Do not create a virtual environment. The active interpreter is inventoried before any installation. The tested Windows baseline is Python 3.11.9, Whisper 20250625, PyTorch 2.3.0+cu118, Pillow 10.3.0 with RAQM, NumPy 1.26.4, OpenCV 4.11.0.86 and Tesseract 5.5.3. These are known-good starting points, not demands to downgrade other working environments.
 
-Linux (Debian/Ubuntu):
-```bash
-sudo apt install python3 python3-venv git ffmpeg tesseract-ocr tesseract-ocr-eng tesseract-ocr-fas
-bash install.sh --profile standard --install-assets
-source .venv/bin/activate
-python doctor.py
+Windows:
+```powershell
+python scripts/dependencies.py --profile standard
+python doctor.py --profile standard
+# Only after inspecting results, if essentials are missing:
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Profile standard -InstallMissing -InstallAssets -WhisperModel base
 ```
-macOS (Homebrew):
+Linux/macOS (existing interpreter):
 ```bash
-brew install python@3.11 git ffmpeg tesseract tesseract-lang
-bash install.sh --profile standard --install-assets
-source .venv/bin/activate
-python doctor.py
+python3 scripts/dependencies.py --profile standard
+python3 doctor.py --profile standard
+# Only after reviewing missing dependencies:
+bash install.sh --profile standard --install-missing --install-assets --whisper-model base
 ```
-Ensure python3 on PATH is compatible (Whisper/PyTorch safest Python 3.11). System package installs need privileges; inspect distro instructions. No system tools are changed on Linux/macOS by install.sh. Installer profiles: minimal = FFmpeg and Whisper; standard = image/OCR/subtitle/render packages; full = optional audio/vision Python packages. CPU PyTorch is default; use [official PyTorch selector](https://docs.pytorch.org/get-started/locally/) to install a compatible GPU build in a separate environment. To prevent unwanted large downloads, installers ask before fetching multi-GB packages and do not download speech models unless selected. Use -WhisperModel base on Windows or --whisper-model base on Unix. Approx weights tiny 78 MB/base 148 MB/small 488 MB/medium 1.54 GB/large-v3 3.1 GB. Actual size and memory vary. To choose another model, change project config. Add -TTS/--tts only for optional Gemini API; -Yes/--yes opts in to downloads.
+The installer accepts explicit install-missing only, performs a resolver dry run and refuses to modify any existing installed distribution. It requests confirmation before actually installing missing packages and assets/weights. Existing incompatible packages require a reviewed repair plan; nothing is downgraded automatically. Do not select --yes without approving downloads. System tools (FFmpeg/FFprobe, Tesseract OCR and the source-language data) are installed separately by the OS operator when missing; this project never modifies system tools. The portable standard renderer uses Pillow RAQM + FFmpeg + native Tesseract CLI, with no mandatory OpenCV wrapper. Optional full profile checks extra processing libraries for advanced tasks. Whisper release baseline is openai-whisper==20250625. Choose cached multilingual base for lightweight CPU/GPU, small or medium when memory and quality require it; large-v3/turbo optional. The CLI refuses an uncached model instead of initiating an unexpected download. Model sizes approximate tiny 75MB/base 145MB/small 460MB/medium 1.5GB/large-v3 3GB/turbo 1.6GB. TTS SDK is optional, unnecessary for Google AI Flow.
 
 ### Install the Codex skill
 After cloning, make the repository discoverable as a skill. Ask Codex:
@@ -53,7 +48,7 @@ flowchart TD
 ```
 
 ```bash
-python scripts/localize.py init MyVideoProject
+python scripts/localize.py init MyVideoProject --reference "INPUT_VIDEO.mp4"
 # Copy your reference to MyVideoProject/Reference/video.mp4.
 python scripts/localize.py analyze MyVideoProject --interval 2
 python scripts/localize.py transcribe MyVideoProject
@@ -62,15 +57,16 @@ python scripts/timing.py MyVideoProject/Reference/video.mp4 --wpm 128
 # Place approved Persian narration in MyVideoProject/Raw/voice.wav
 python scripts/timing.py MyVideoProject/Reference/video.mp4 --voice MyVideoProject/Raw/voice.wav
 python scripts/localize.py voice-transcribe MyVideoProject
-python scripts/localize.py captions MyVideoProject --mode word
-python scripts/localize.py ocr MyVideoProject --interval 0.5
+python scripts/align_candidates.py MyVideoProject/Analysis/approved-text.txt MyVideoProject/Analysis/voice-transcript.json --out MyVideoProject/Analysis/alignment-candidates.json
+# Review actual timing and mask; use prepare_preview.py as described in references/visual.md.
+python scripts/localize.py ocr MyVideoProject --interval 0.25
 python scripts/localize.py preview MyVideoProject
 # After human review and approval:
 python scripts/localize.py approve MyVideoProject
 python scripts/localize.py final MyVideoProject
 python scripts/localize.py validate MyVideoProject
 ```
-Preserve raw files; edit only config/analysis plans. If no narration is intended, explicitly choose --silent for both preview and final. The visual-only beta renderer omits reference audio intentionally. The final file is MP4 H.264/AAC with original dimensions/FPS by default; variable-frame-rate input, rotation metadata, HDR and other formats need manual normalization/review. Change config for sizing and captions. Do not mix copyrighted music or generate recognizable copies. Use personally owned/authorized audio only. Optional authorized music/SFX mixing must be manually performed & checked; fields reserve future support.
+Preserve raw files; edit only config/analysis plans. If no narration is intended, explicitly choose --silent for both preview and final. The visual-only beta renderer omits reference audio intentionally. The final file is MP4 H.264/AAC with original dimensions/FPS by default; variable-frame-rate input, rotation metadata, HDR and other formats need manual normalization/review. Change config for sizing and captions. Do not mix copyrighted music or generate recognizable copies. Use personally owned/authorized audio only. The approved original/authorized separate music and SFX mixing workflow is explained in the audio guide; audition each track and preview.
 
 ### Project layout
 - Reference/video.mp4 input, Raw/voice.wav input voice, Assets/ user font and logo.
@@ -79,14 +75,14 @@ Preserve raw files; edit only config/analysis plans. If no narration is intended
 - config.json: source/voice paths, Whisper model/device, OCR languages, typography, preview/final resolution/rate and opacity. Manual approval check hashes original files and plans. Any change requires new preview approval. Never run approve without the human's actual approval.
 
 ### Gemini speech
-Manual default: use the prepared approved Persian transcript, selected stock voice and English style in an authorized TTS interface; provide WAV. [Gemini docs](https://aistudio.google.com/docs/speech-generation), exact model gemini-3.8-flash-tts. Test voice fit; only documented cues. TTS API is optional, availability and billing depend on region and authorization. Never use as a means to bypass provider restrictions; no credentials required for local work. For a lawful opted-in API:
+Strict default: use Gemini 3.8 Flash TTS in the user's Google AI Flow speech workflow. Provide the English Style and actual Persian Text/Expression separately using [flow example](examples/flow-plan.example.json), validated by `python scripts/flow_packet.py PROJECT/Analysis/flow-plan.json`; follow [the voice guide](references/voice.md). No alternate model substitution. Provide WAV. [Gemini docs](https://aistudio.google.com/docs/speech-generation), exact model gemini-3.8-flash-tts. Test voice fit; only documented cues. TTS API is optional, availability and billing depend on region and authorization. Never use as a means to bypass provider restrictions; no credentials required for local work. For a lawful opted-in API:
 ```bash
 python scripts/tts.py --text approved.txt --speaker Sulafat --style "Warm reflective Iranian Persian" --out MyVideoProject/Raw/voice.wav --allow-external
 ```
 Set GEMINI_API_KEY locally first; never commit. No automatic voice cloning or uploaded reference speech. API path is not live tested.
 
 ### OCR, subtitles and branding
-Pillow RAQM shapes Persian. Installer --install-assets fetches Vazirmatn and OFL license, Tesseract English/Persian data. Set language to eng+fas if both present. Confirm OCR boxes manually, create Analysis/replacements.json per [visual guide](references/visual.md); use explicit authorization to replace only eligible text. Review fast-moving objects, cuts, readability and original watermarks. Inpainted text regions and interpolated positions can require repair. Set optional logo_path relative to project, e.g. Assets/logo.png, opacity .35. No RoboAV logo required. Original logos/watermarks preserved unless authorized. Background/music settings are future placeholders; no automatic sourcing.
+Pillow RAQM shapes Persian. Installer --install-assets fetches Vazirmatn and OFL license, Tesseract English/Persian data. Set language to eng+fas if both present. Confirm OCR boxes manually, create Analysis/replacements.json per [visual guide](references/visual.md); use explicit authorization to replace only eligible text. Review fast-moving objects, cuts, readability and original watermarks. Review automatic lower-region caption candidates and tracked keyframes; the original approved caption is blurred before the adaptive frosted glass layer is drawn. Dark/light text and glass follow local scene brightness. Complex masks require repair. Set optional logo_path relative to project, e.g. Assets/logo.png, opacity .35. No RoboAV logo required. Original logos/watermarks preserved unless authorized. Create Analysis/audio-plan.json to mix approved separate original soundtrack/FX stems; see [audio guide](references/audio.md). No automatic sourcing or protected-music reconstruction. Sound plugin is the default when composing original music; user workflow Lemo-Opuscar only for original composition if chosen.
 
 ### Optional advanced editors and skills
 Not needed for the core renderer. Install separately after verifying upstream versions/licenses:
@@ -110,7 +106,13 @@ These integrations are documented but not installed/tested by this beta. No auto
 - Update: `powershell -ExecutionPolicy Bypass -File .\update.ps1` or `bash update.sh` (fast-forward only, stops on tracked changes).
 
 ## Demo and limitations
-The example generator creates a new silent synthetic chart/title with Persian subtitles (no personal video, no protected music). It demonstrates RTL, OCR-assisted text replacement plan and preview approval only; genuine Persian speech example and complex tracked graphics are future work. See [synthetic before](examples/demo-before.mp4), [synthetic after (silent)](examples/demo-after-silent.mp4) and examples/demo.py. Actual visual quality varies; beta relies on agent/human for translation, language nuance, style and OCR review, speaker audition and complex masks, VFR and color management. No fully automatic optical-flow/perspective/voice-duration correction yet. Review before publishing content.
+The first example generator creates a silent synthetic chart/title with Persian subtitles (no personal video, no protected music). It demonstrates RTL, OCR-assisted text replacement plan and preview approval only; genuine Persian speech example and complex tracked graphics are future work. See [synthetic before](examples/demo-before.mp4), [synthetic after (silent)](examples/demo-after-silent.mp4) and examples/demo.py. Actual visual quality varies; beta relies on agent/human for translation, language nuance, style and OCR review, speaker audition and complex masks, VFR and color management. No fully automatic optical-flow/perspective/voice-duration correction yet. Review before publishing content.
 
 ## Privacy and license
 Local processing except optional dependency/model/font downloads and opted-in Gemini. User is responsible for media rights; never remove marks unauthorized. MIT for our own code; [third-party notices](THIRD_PARTY_NOTICES.md) apply to dependencies. [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md).
+
+### Second demo (v2)
+[Synthetic English/French moving captions before](examples/demo-v2-before.mp4) / [Persian adaptive glass after](examples/demo-v2-after.mp4). The after clip contains a short original synthetic test effect over silent test voice, not narration or music. Reproduce with examples/demo_v2.py (supply a legal local font), analyze/OCR, review candidate tracks, set Persian text+approval, preview and final.
+
+## Beta.2: reliable default workflow
+A video path plus a localization request is enough; the skill handles the workflow automatically. Only the exact text/voice handoff and preview approval require the owner. Use the existing interpreter and cached multilingual model. Never install again automatically. The revised preparation helper validates exact approved text, real ASR-anchored cue timing, and source-pixel visual masking. Source-frame-rate preview uses smaller, legible adaptive glass bubbles. A stale caption plan falls back to a clearly marked draft using the exact approved words and observed ASR anchors; draft output requires timing review and a new preview before final. Prior previews remain saved. See references/voice.md and references/visual.md for exact command examples. Synthetic examples are visual tests, not evidence of speech alignment or live Gemini generation.

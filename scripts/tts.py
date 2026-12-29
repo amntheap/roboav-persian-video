@@ -7,6 +7,7 @@ def main():
     p.add_argument("--speaker",required=True);p.add_argument("--model",default="gemini-3.8-flash-tts")
     p.add_argument("--out",type=Path,required=True);p.add_argument("--allow-external",action="store_true")
     a=p.parse_args()
+    if a.model!="gemini-3.8-flash-tts":p.error("This skill uses only Gemini 3.8 Flash TTS")
     if not a.allow_external:p.error("Explicit authorization required to transmit text/style to Gemini.")
     if not os.getenv("GEMINI_API_KEY"):p.error("Set GEMINI_API_KEY in environment, never commit it.")
     if a.out.exists():p.error("Refusing to overwrite an existing file.")

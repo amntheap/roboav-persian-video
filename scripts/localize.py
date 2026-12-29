@@ -14,7 +14,9 @@ def probe(file):
     d=json.loads(run("ffprobe","-v","error","-show_streams","-show_format","-of","json",file).stdout)
     v=next((x for x in d["streams"] if x["codec_type"]=="video"),None)
     a=next((x for x in d["streams"] if x["codec_type"]=="audio"),None)
-    return {"duration":float(d["format"]["duration"]),"video":v,"audio":a}
+    container=float(d["format"]["duration"])
+    chosen=(v or a or {}).get("duration")
+    return {"duration":float(chosen) if chosen not in (None,"N/A") else container,"container_duration":container,"video":v,"audio":a}
 def validate_config(c):
     for k in ("reference","voice","font"):
         if not isinstance(c.get(k),str) or not c[k] or Path(c[k]).is_absolute() or ".." in Path(c[k]).parts:
@@ -26,6 +28,8 @@ def validate_config(c):
     for k in ("subtitle_size","preview_long_edge","preview_fps"):
         if not isinstance(c.get(k),(int,float)) or not math.isfinite(c[k]) or c[k]<=0:raise ValueError(f"Invalid {k}")
     if c.get("device") not in ("auto","cpu","cuda","mps"):raise ValueError("Invalid device")
+    if c.get("tts_model","gemini-3.8-flash-tts")!="gemini-3.8-flash-tts":raise ValueError("Only Gemini 3.8 Flash TTS in this workflow")
+    if c.get("whisper_model") not in ("tiny","base","small","medium","large-v3","turbo"):raise ValueError("Use a supported multilingual Whisper model")
     if c.get("ocr_engine")!="tesseract":raise ValueError("Only Tesseract is implemented")
     if c.get("output_format")!="mp4":raise ValueError("Only MP4 is implemented")
     if not isinstance(c.get("approval_required"),bool):raise ValueError("Invalid approval_required")
@@ -41,11 +45,28 @@ def ref(p,c):
     x=p/c["reference"]
     if not x.is_file(): raise ValueError(f"Missing input: {x}")
     return x
-def init(p):
+def init(p,reference=None):
     p=Path(p).resolve()
     for x in ("Reference","Raw","Assets","Analysis","Working","Out/Preview","Out/Final"):
         (p/x).mkdir(parents=True,exist_ok=True)
     if not (p/"config.json").exists(): shutil.copyfile(ROOT/"config.example.json",p/"config.json")
+    # Copy an existing local font into new project assets only, without installation.
+    f=p/"Assets/Vazirmatn.ttf"
+    if not f.exists():
+        import sys
+        sys.path.insert(0,str(ROOT))
+        from doctor import existing_font
+        found=existing_font()
+        if found:shutil.copyfile(found,f)
+    if reference is not None:
+        source=Path(reference).resolve(strict=True)
+        if not source.is_file():raise ValueError("Reference must be a video file.")
+        target=p/"Reference"/source.name
+        if target.exists() and hash_file(target)!=hash_file(source):raise ValueError("Reference already exists with different bytes.")
+        if not target.exists():shutil.copy2(source,target)
+        cfg=load(p/"config.json")
+        cfg["reference"]=target.relative_to(p).as_posix()
+        write(p/"config.json",cfg)
 def analyze(p,c,interval):
     if interval<=0: raise ValueError("Interval must be positive")
     src=ref(p,c); info=probe(src); v=info["video"]
@@ -72,18 +93,21 @@ def transcribe(p,c,voice=False):
     if device=="auto": device="cuda" if torch.cuda.is_available() else "cpu"
     src=p/c["voice"] if voice else ref(p,c)
     if not src.is_file(): raise ValueError("Missing voice input")
-    model=whisper.load_model(c["whisper_model"],device=device)
+    model_name=c["whisper_model"]
+    cached=Path.home()/".cache/whisper"/(model_name+".pt")
+    if not cached.exists():raise ValueError("Whisper model not cached. Review download and run installer explicitly; no automatic download.")
+    # Whisper normally re-downloads a corrupted named cache entry. Validate the
+    # release-published checksum first, so regular transcription never requests it.
+    expected=whisper._MODELS[model_name].split("/")[-2]
+    if hash_file(cached)!=expected:
+        raise ValueError("Cached Whisper model checksum does not match the official release. Review an explicit repair/download; no automatic download.")
+    model=whisper.load_model(model_name,device=device,download_root=str(cached.parent))
     lang="fa" if voice else (None if c["source_language"]=="auto" else c["source_language"])
     data=model.transcribe(str(src),language=lang,word_timestamps=True,fp16=device=="cuda")
     write(p/"Analysis"/("voice-transcript.json" if voice else "transcript.json"),data)
 def captions(p,c,mode):
-    d=load(p/"Analysis/voice-transcript.json")
-    rows=[]
-    for s in d["segments"]:
-        if mode=="word":
-            for w in s.get("words",[]):
-                rows.append(dict(start=w["start"],end=w["end"],text=w["word"].strip()))
-        else: rows.append(dict(start=s["start"],end=s["end"],text=s["text"].strip()))
+    from narration import canonical_cues
+    rows=canonical_cues(p,mode)
     validate_cues(rows)
     write(p/"Analysis/captions.json",rows)
     def stamp(t):
@@ -98,23 +122,24 @@ def validate_cues(rows):
             raise ValueError("Invalid/overlapping caption")
         end=b
 def ocr(p,c,interval):
-    import cv2, pytesseract
-    if interval<=0: raise ValueError("Interval must be positive")
-    src=ref(p,c); cap=cv2.VideoCapture(str(src)); fps=cap.get(cv2.CAP_PROP_FPS); n=0; rows=[]
-    if not fps: raise ValueError("Cannot read source")
-    while True:
-        ok,fr=cap.read()
-        if not ok: break
-        if n%max(1,round(interval*fps))==0:
-            data=pytesseract.image_to_data(fr,lang=c["ocr_languages"],config="--psm 11",output_type=pytesseract.Output.DICT)
-            words=[]
-            for j,word in enumerate(data["text"]):
-                conf=float(data["conf"][j])
-                if word.strip() and conf>=c["ocr_confidence"]:
-                    words.append(dict(text=word,confidence=conf,box=[int(data[k][j]) for k in ("left","top","width","height")]))
-            rows.append(dict(seconds=n/fps,words=words))
-        n+=1
-    cap.release();write(p/"Analysis/ocr.json",rows)
+    from PIL import Image
+    from io import BytesIO
+    from visual import ocr_frame,tracks
+    if interval<=0:raise ValueError("Interval must be positive")
+    src=ref(p,c);info=probe(src);v=info["video"];rows=[]
+    scenes_file=p/"Analysis/scenes.json"
+    cuts=load(scenes_file)["cuts_seconds"] if scenes_file.exists() else []
+    source_fps=float(Fraction(v["avg_frame_rate"]))
+    times=sorted(set([n*interval for n in range(math.ceil(info["duration"]/interval))]+[max(0,t-1/source_fps) for t in cuts+[info["duration"]]]+cuts))
+    for t in times:
+        data=sp.check_output(["ffmpeg","-v","error","-ss",str(t),"-i",str(src),"-frames:v","1","-c:v","png","-f","image2pipe","-"])
+        if not data:continue
+        img=Image.open(BytesIO(data)).convert("RGB")
+        rows.append({"seconds":t,"lines":ocr_frame(img,c["ocr_languages"],c["ocr_confidence"])})
+    write(p/"Analysis/ocr.json",rows)
+    proposed=tracks(rows,interval,(v["width"],v["height"]),cuts)
+    for x in proposed:x["end"]=min(info["duration"],x["end"])
+    write(p/"Analysis/caption-track-candidates.json",proposed)
 def approved_boxes(p):
     f=p/"Analysis/replacements.json"
     if not f.exists(): return []
@@ -125,27 +150,6 @@ def approved_boxes(p):
         ts=[q["seconds"] for q in r["keyframes"]]
         if ts!=sorted(set(ts)): raise ValueError("Keyframes must be sorted and unique")
     return rows
-def position(r,t):
-    import numpy as np
-    keys=r["keyframes"]; ts=[x["seconds"] for x in keys]
-    return [round(np.interp(t,ts,[x["box"][j] for x in keys])) for j in range(4)]
-def draw_bubble(img,text,center,fontfile,fontpx,c,scale=1):
-    from PIL import Image,ImageDraw,ImageFont,features
-    if not features.check_feature("raqm"): raise ValueError("Pillow RAQM required for correct Persian shaping")
-    w,h=img.size
-    f=ImageFont.truetype(str(fontfile),fontpx,layout_engine=ImageFont.Layout.RAQM)
-    lay=Image.new("RGBA",img.size);d=ImageDraw.Draw(lay)
-    while f.getlength(text,direction="rtl")>w*.84 and fontpx>10:
-        fontpx-=1;f=ImageFont.truetype(str(fontfile),fontpx,layout_engine=ImageFont.Layout.RAQM)
-    l,u,r,b=d.textbbox((0,0),text,font=f,direction="rtl")
-    pad=max(5,round(fontpx*.42)); bw=r-l+2*pad; bh=b-u+2*pad
-    x=min(max(center[0]-bw/2,w*.05),w*.95-bw);y=min(max(center[1]-bh/2,h*.06),h*.88-bh)
-    # Derive low-intensity tint from local background, darkened for contrast.
-    crop=img.crop((int(x),int(y),int(x+bw),int(y+bh))).resize((1,1)).getpixel((0,0))
-    tint=tuple(round(k*.24+13) for k in crop[:3])
-    if c["adaptive_bubble"]: d.rounded_rectangle((x,y,x+bw,y+bh),radius=round(bh*.42),fill=(*tint,round(c["bubble_opacity"]*255)))
-    d.text((x+pad-l,y+pad-u),text,font=f,direction="rtl",fill=(247,247,247,255),stroke_width=0)
-    return Image.alpha_composite(img.convert("RGBA"),lay).convert("RGB")
 def hash_file(path):
     h=hashlib.sha256()
     with Path(path).open("rb") as f:
@@ -153,8 +157,10 @@ def hash_file(path):
     return h.hexdigest()
 def signature(p,c):
     paths=[p/"config.json",ref(p,c)]
-    for name in (c["voice"],c.get("logo_path"),c.get("font"),"Analysis/captions.json","Analysis/replacements.json"):
+    for name in (c["voice"],c.get("logo_path"),c.get("font"),"Analysis/captions.json","Analysis/approved-narration.json","Analysis/flow-plan.json","Analysis/visual-review.json","Analysis/replacements.json","Analysis/audio-plan.json"):
         if name and (p/name).is_file(): paths.append(p/name)
+    from audio_mix import audio_plan
+    paths.extend(p/r["path"] for r in audio_plan(p,probe(ref(p,c))["duration"]))
     result={str(x.relative_to(p)):hash_file(x) for x in paths}
     fallback=ROOT/"assets/fonts/Vazirmatn.ttf"
     if fallback.is_file():result["installed_font"]=hash_file(fallback)
@@ -164,13 +170,16 @@ def approve(p,c,review=True):
     manifest=p/"Working/preview-manifest.json"
     if not preview.is_file() or not manifest.is_file(): raise ValueError("Render preview first")
     m=load(manifest)
+    if m.get("draft_alignment"):raise ValueError("Draft preview cannot be approved for final; review actual audio cues with prepare_preview.py then render a new preview.")
     if m["inputs"]!=signature(p,c) or m["preview_sha256"]!=hash_file(preview):raise ValueError("Preview inputs changed")
     write(p/"Working/approval.json",load(manifest))
-def render(p,c,final=False,silent=False):
-    import cv2,numpy as np
+def render(p,c,final=False,silent=False,draft=False):
     from PIL import Image
+    from visual import position,draw_bubble,blur_box
+    from audio_mix import audio_plan,mix_args
     if final and c["approval_required"]:
         a=load(p/"Working/approval.json")
+        if a.get("draft_alignment"):raise ValueError("Draft alignment requires reviewed cues and a new preview before final.")
         if a["inputs"]!=signature(p,c) or a.get("silent")!=silent or a["preview_sha256"]!=hash_file(p/"Out/Preview/preview.mp4"):raise ValueError("Approval stale; review fresh preview")
     src=ref(p,c);info=probe(src); v=info["video"]
     voice=p/c["voice"]; has_voice=voice.is_file() and not silent
@@ -181,12 +190,29 @@ def render(p,c,final=False,silent=False):
         ow,oh=w,h; ofps=fps
     else:
         scale=min(1,c["preview_long_edge"]/max(w,h));ow,oh=max(2,round(w*scale/2)*2),max(2,round(h*scale/2)*2)
-        ofps=min(fps,c["preview_fps"])
+        ofps=fps  # Lower resolution for preview, never hide motion with low frame rate.
     if c["final_resolution"]!="auto" and final:ow,oh=map(int,c["final_resolution"])
     if c["final_fps"]!="auto" and final:ofps=float(c["final_fps"])
     if not (ow%2==oh%2==0 and ofps>0): raise ValueError("Resolution must be even and FPS positive")
     if has_voice and probe(voice)["duration"]>info["duration"]+.02:raise ValueError("Voice exceeds video duration. Shorten pauses or regenerate; no truncation.")
     captions_file=p/"Analysis/captions.json"; cues=load(captions_file) if captions_file.exists() else []
+    if has_voice:
+        from narration import canonical_cues, require_visual_review, draft_cues
+        require_visual_review(p)
+        if not final:
+            try:
+                expected=canonical_cues(p,c["subtitle_mode"])
+                if cues!=expected:raise ValueError("Stale cues")
+            except ValueError:
+                # A draft can be useful for the user's review, never for final approval.
+                draft=True
+            if draft:
+                cues=draft_cues(p)
+                write(p/"Analysis/draft-captions.json",cues)
+                print("DRAFT: exact approved wording and ASR boundaries, timing needs listening review; not eligible for final.")
+        else:
+            expected=canonical_cues(p,c["subtitle_mode"])
+            if cues!=expected:raise ValueError("Captions must come from approved reviewed wording.")
     validate_cues(cues);starts=[q["start"] for q in cues]
     boxes=approved_boxes(p)
     fontfile=p/c["font"]
@@ -199,30 +225,27 @@ def render(p,c,final=False,silent=False):
     out=p/("Out/Final/final.mp4" if final else "Out/Preview/preview.mp4")
     temp=p/"Working/render-video.mp4"
     if src.resolve() in (out.resolve(),temp.resolve()) or voice.resolve() in (out.resolve(),temp.resolve()):raise ValueError("Output overlaps raw input")
-    cap=cv2.VideoCapture(str(src)); index=-1; n=0
-    encoder=sp.Popen(["ffmpeg","-v","error","-y","-f","rawvideo","-pix_fmt","bgr24","-s",f"{ow}x{oh}","-r",str(ofps),"-i","-","-c:v","libx264","-preset","fast","-crf","16" if final else "26","-pix_fmt","yuv420p",str(temp)],stdin=sp.PIPE)
+    n=0
+    decoder=sp.Popen(["ffmpeg","-v","error","-i",str(src),"-vf",f"fps={ofps}","-f","rawvideo","-pix_fmt","rgb24","-"],stdout=sp.PIPE)
+    encoder=sp.Popen(["ffmpeg","-v","error","-y","-f","rawvideo","-pix_fmt","rgb24","-s",f"{ow}x{oh}","-r",str(ofps),"-i","-","-c:v","libx264","-preset","fast","-crf","16" if final else "26","-pix_fmt","yuv420p",str(temp)],stdin=sp.PIPE)
     try:
         while n/ofps<info["duration"]-0.5/ofps:
-            t=n/ofps; target=round(t*fps)
-            while index<target:
-                ok,frame=cap.read();index+=1
-                if not ok:break
-            if frame is None:break
-            # Explicitly reviewed text boxes only, interpolate moving keyframes.
+            t=n/ofps
+            frame=decoder.stdout.read(w*h*3)
+            if not frame:break
+            if len(frame)!=w*h*3:raise ValueError("Partial decoded frame")
+            img=Image.frombytes("RGB",(w,h),frame)
             active=[r for r in boxes if r["start"]<=t<r["end"]]
-            for r in active:
-                x,y,bw,bh=position(r,t)
-                x0,y0=max(0,x-3),max(0,y-3);x1,y1=min(w,x+bw+3),min(h,y+bh+3)
-                if x0>=x1 or y0>=y1:continue
-                mask=np.zeros((h,w),np.uint8);mask[y0:y1,x0:x1]=255
-                frame=cv2.inpaint(frame,mask,4,cv2.INPAINT_TELEA)
-            resized=cv2.resize(frame,(ow,oh));img=Image.fromarray(cv2.cvtColor(resized,cv2.COLOR_BGR2RGB))
+            for r in active:img=blur_box(img,position(r,t))
+            img=img.resize((ow,oh),Image.Resampling.LANCZOS)
             fpx=max(14,round(c["subtitle_size"]*oh/1080))
             for r in active:
-                x,y,bw,bh=position(r,t);img=draw_bubble(img,r["text"],((x+bw/2)*ow/w,(y+bh/2)*oh/h),fontfile,fpx,c)
+                if r.get("mask_only"):continue
+                x,y,bw,bh=position(r,t);img=draw_bubble(img,r["text"],((x+bw/2)*ow/w,(y+bh/2)*oh/h),fontfile,fpx,c,min_width=(bw+max(16,bh*.65))*ow/w)
             j=bisect.bisect_right(starts,t)-1
             if j>=0 and t<cues[j]["end"]:
                 u=cues[j];center=(ow/2,oh*.75)
+                if any(not r.get("mask_only") for r in active): center=(ow/2,oh*.64)
                 if u.get("box"):
                     x,y,bw,bh=u["box"];center=((x+bw/2)*ow/w,(y+bh/2)*oh/h)
                 img=draw_bubble(img,u["text"],center,fontfile,fpx,c)
@@ -231,19 +254,24 @@ def render(p,c,final=False,silent=False):
                 m=mark.resize((mw,mh));factor=min(1,t/.5,(info["duration"]-t)/.5)*c["logo_opacity"]
                 m.putalpha(m.getchannel("A").point(lambda x:round(x*factor)))
                 img.paste(m,(round(ow*.07) if int(t/8)%2==0 else round(ow*.93)-mw,round(oh*.09)),m)
-            encoder.stdin.write(cv2.cvtColor(np.array(img),cv2.COLOR_RGB2BGR).tobytes());n+=1
+            encoder.stdin.write(img.tobytes());n+=1
     finally:
-        cap.release();encoder.stdin.close();code=encoder.wait()
+        decoder.stdout.close();decoder.wait();encoder.stdin.close();code=encoder.wait()
     if code!=0 or n==0:raise ValueError("Video encoding failed")
     args=["ffmpeg","-v","error","-y","-i",temp]
     if has_voice:
         actual_video=n/ofps
         if probe(voice)["duration"]>actual_video+.001:raise ValueError("Voice exceeds rendered video; shorten or regenerate rather than clipping.")
-        args += ["-i",voice,"-map","0:v","-map","1:a","-af",f"apad=whole_dur={actual_video:.6f}","-c:a","aac"]
+        args += mix_args(p,voice,audio_plan(p,actual_video),actual_video)
     else: args += ["-map","0:v","-an"]
-    args += ["-c:v","copy","-movflags","+faststart",out]
-    run(*args); validate(out,info["duration"],ofps)
-    if not final:write(p/"Working/preview-manifest.json",{"inputs":signature(p,c),"preview_sha256":hash_file(out),"silent":silent})
+    staged=p/"Working"/("final-candidate.mp4" if final else "preview-candidate.mp4")
+    args += ["-c:v","copy","-movflags","+faststart",staged]
+    run(*args); validate(staged,info["duration"],ofps)
+    if out.exists():
+        prior=out.with_name(out.stem+"-"+hash_file(out)[:12]+out.suffix)
+        if not prior.exists():shutil.copy2(out,prior)
+    staged.replace(out)
+    if not final:write(p/"Working/preview-manifest.json",{"inputs":signature(p,c),"preview_sha256":hash_file(out),"silent":silent,"draft_alignment":draft})
 def validate(out,expected=None,fps=None):
     info=probe(out)
     if not info["video"]:raise ValueError("No video")
@@ -255,9 +283,10 @@ def main():
     parser.add_argument("command",choices=["init","analyze","transcribe","voice-transcribe","captions","ocr","preview","approve","final","validate"])
     parser.add_argument("project",type=Path);parser.add_argument("--interval",type=float,default=2)
     parser.add_argument("--mode",choices=["word","sentence"])
+    parser.add_argument("--reference",type=Path,help="Input video for init; copies without replacing existing source")
     parser.add_argument("--silent",action="store_true",help="Render visual-only demonstration")
     a=parser.parse_args()
-    if a.command=="init":init(a.project);return
+    if a.command=="init":init(a.project,a.reference);return
     p,c=project(a.project)
     if a.command=="analyze":analyze(p,c,a.interval)
     elif a.command in ("transcribe","voice-transcribe"):transcribe(p,c,a.command=="voice-transcribe")
@@ -266,5 +295,8 @@ def main():
     elif a.command=="preview":render(p,c,silent=a.silent)
     elif a.command=="approve":approve(p,c)
     elif a.command=="final":render(p,c,final=True,silent=a.silent)
-    else:validate(p/"Out/Final/final.mp4")
+    else:
+        candidate=p/"Out/Final/final.mp4"
+        if not candidate.is_file():candidate=p/"Out/Preview/preview.mp4"
+        validate(candidate)
 if __name__=="__main__":main()

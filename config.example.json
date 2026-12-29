@@ -5,7 +5,7 @@
   "target_language": "fa",
   "tts_provider": "gemini",
   "tts_model": "gemini-3.8-flash-tts",
-  "tts_mode": "manual",
+  "tts_mode": "manual-flow",
   "speaker_selection": "auto",
   "whisper_model": "base",
   "device": "auto",

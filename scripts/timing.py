@@ -19,7 +19,7 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument("reference",type=Path)
     p.add_argument("--voice",type=Path)
-    p.add_argument("--text",type=Path)
+    p.add_argument("--text",type=Path,help="UTF-8 narration text FILE, not literal prose")
     p.add_argument("--wpm",type=float,default=128)
     p.add_argument("--reserve",type=float,help="Seconds for non-speech sections and tail")
     p.add_argument("--keep",type=float,default=.35)
@@ -31,9 +31,11 @@ def main():
     target=length-reserve
     out=dict(video_s=length,voice_target_s=target,wpm=a.wpm,word_budget=math.floor(target*a.wpm/60))
     if a.text:
-        text=re.sub(r"<[^>]*>"," ",a.text.read_text(encoding="utf-8-sig"))
+        raw=a.text.read_text(encoding="utf-8-sig")
+        text=re.sub(r"<[^>]*>"," ",raw)
+        cue_seconds=sum({"short pause":0.25,"long pause":0.7,"breath":0.25,"laugh":0.5,"sigh":0.5,"cough":0.5}.get(t,0) for t in re.findall(r"<([^>]+)>",raw))
         count=sum(any(c.isalnum() for c in w) for w in text.split())
-        out.update(words=count,estimated_s=count*60/a.wpm)
+        out.update(words=count,estimated_s=count*60/a.wpm+cue_seconds,expression_estimate_s=cue_seconds,estimated_excess_s=max(0,count*60/a.wpm+cue_seconds-target))
     if a.voice:
         actual=duration(a.voice,"a:0")
         log=run("ffmpeg","-hide_banner","-nostats","-i",str(a.voice),"-map","0:a:0",
