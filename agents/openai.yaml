@@ -1,0 +1,4 @@
+interface:
+  display_name: "RoboAV Persian Video Localizer"
+  short_description: "Localize reference video with Persian narration and subtitles"
+  default_prompt: "Use $roboav-persian-video to localize my supplied video into Persian; prepare narration and timing first."

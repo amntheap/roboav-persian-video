@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+*.log
+node_modules/
+assets/fonts/
+assets/tessdata/
+*.pt
+*.pth
+*.onnx
+Working/
+Raw/
+Reference/
+Out/
+Analysis/
+.DS_Store
